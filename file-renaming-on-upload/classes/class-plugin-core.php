@@ -68,6 +68,51 @@ if ( ! class_exists( 'FROU\Plugin_Core' ) ) {
 		public $upload_in_progress = false;
 
 		/**
+		 * True while WordPress 7.1+ receives a small size that the browser made of a photo.
+		 *
+		 * @since 2.8.0
+		 *
+		 * @var bool
+		 */
+		protected $photo_size_request = false;
+
+		/**
+		 * Names of the files uploaded in this request, before any change. Key: the saved file, value: the name on the user's computer.
+		 *
+		 * @since 2.8.0
+		 *
+		 * @var array
+		 */
+		protected $uploaded_names = array();
+
+		/**
+		 * The name of the file that is being uploaded, before any change.
+		 *
+		 * @since 2.8.0
+		 *
+		 * @var string
+		 */
+		protected $current_upload_name = '';
+
+		/**
+		 * True while a name is only worked out, without an upload.
+		 *
+		 * @since 2.8.0
+		 *
+		 * @var bool
+		 */
+		public $only_naming = false;
+
+		/**
+		 * AI suggestions.
+		 *
+		 * @since 2.8.0
+		 *
+		 * @var Ai
+		 */
+		public $ai;
+
+		/**
 		 * options.
 		 *
 		 * @since 1.0.0
@@ -118,6 +163,13 @@ if ( ! class_exists( 'FROU\Plugin_Core' ) ) {
 			// WPFactory admin menu.
 			WPFactory_Admin_Menu::get_instance();
 
+			// Example of the resulting name on the settings page.
+			Admin_Pages\Example::init();
+
+			// AI suggestions, only when a user asks for them.
+			$this->ai = new Ai();
+			$this->ai->init();
+
 			// Settings.
 			add_action( 'init', array( $this, 'handle_settings_page' ) );
 			add_action( 'init', array( $this, 'add_options' ), 1 );
@@ -126,13 +178,16 @@ if ( ! class_exists( 'FROU\Plugin_Core' ) ) {
 			add_filter( 'wp_handle_upload_prefilter', array( $this, 'set_upload_in_progress' ) );
 			add_filter( 'wp_handle_sideload_prefilter', array( $this, 'set_upload_in_progress' ) );
 
+			// The small sizes of a photo that is in the library already keep the name of that photo.
+			add_filter( 'rest_request_before_callbacks', array( $this, 'start_photo_size_request' ), 10, 2 );
+			add_filter( 'rest_request_after_callbacks', array( $this, 'end_photo_size_request' ), 10, 2 );
+
 			// Clear the flag when the upload fails too (see add_upload_error_cleanup()). These hooks exist since WordPress 5.7.
 			add_filter( 'wp_handle_upload_overrides', array( $this, 'add_upload_error_cleanup' ) );
 			add_filter( 'wp_handle_sideload_overrides', array( $this, 'add_upload_error_cleanup' ) );
 
 			// Fires for both successful uploads and successful sideloads (WordPress core always applies this single filter, differentiating only via the $context arg).
 			add_filter( 'wp_handle_upload', array( $this, 'clear_upload_in_progress' ), PHP_INT_MAX );
-			add_action( 'admin_init', array( $this, 'add_promoting_notice' ) );
 
 			// Ignored files.
 			add_filter( 'frou_filename_allowed', array( $this, 'block_ignored_filenames' ), 10, 3 );
@@ -188,6 +243,13 @@ if ( ! class_exists( 'FROU\Plugin_Core' ) ) {
 		function save_original_file_name( $post_id ) {
 			$post = get_post( $post_id );
 			update_post_meta( $post_id, '_frou_original_filename', $post->post_name );
+
+			// The name on the user's computer. `_frou_original_filename` can already hold the new name.
+			$file = wp_normalize_path( (string) get_attached_file( $post_id ) );
+			if ( isset( $this->uploaded_names[ $file ] ) ) {
+				update_post_meta( $post_id, '_frou_upload_name', wp_slash( $this->uploaded_names[ $file ] ) );
+				unset( $this->uploaded_names[ $file ] );
+			}
 		}
 
 		/**
@@ -256,33 +318,6 @@ if ( ! class_exists( 'FROU\Plugin_Core' ) ) {
 			}
 
 			return $allowed;
-		}
-
-		/**
-		 * add_promoting_notice.
-		 *
-		 * @version 2.4.5
-		 * @since   2.4.5
-		 */
-		public function add_promoting_notice() {
-			$promoting_notice = wpfactory_promoting_notice();
-			$promoting_notice->set_args( array(
-				'url_requirements'              => array(
-					'page_filename' => 'options-general.php',
-					'params'        => array( 'page' => 'file-renaming-on-upload' ),
-				),
-				'enable'                        => true === apply_filters( 'frou_is_free_version', true ),
-				'optimize_plugin_icon_contrast' => true,
-				'template_variables'            => array(
-					'%notice_class%'       => 'wpfactory-promoting-notice notice notice-info',
-					'%pro_version_url%'    => 'https://wpfactory.com/item/file-renaming-on-upload-wordpress-plugin/',
-					'%plugin_icon_url%'    => 'https://ps.w.org/file-renaming-on-upload/assets/icon-128x128.png',
-					'%pro_version_title%'  => __( 'File Renaming on upload Pro', 'file-renaming-on-upload' ),
-					'%main_text%'          => __( 'Unlock more options with <a href="%pro_version_url%" target="_blank"><strong>%pro_version_title%</strong></a>', 'file-renaming-on-upload' ),
-					'%btn_call_to_action%' => __( 'Upgrade to Pro version', 'file-renaming-on-upload' ),
-				),
-			) );
-			$promoting_notice->init();
 		}
 
 		/**
@@ -365,8 +400,8 @@ if ( ! class_exists( 'FROU\Plugin_Core' ) ) {
 				$ignored_extensions_arr = apply_filters( 'frou_ignored_extensions', $ignored_extensions_arr );
 				$ignored_extensions_arr = array_map( 'trim', $ignored_extensions_arr );
 				$ignored_extensions_arr = array_map( 'sanitize_text_field', $ignored_extensions_arr );
-				$ignored_extensions_arr = array_unique( $ignored_extensions_arr );
-				if ( ! empty( $ignored_extensions_str ) && in_array( $extension, $ignored_extensions_arr, true ) ) {
+				$ignored_extensions_arr = array_unique( array_map( 'strtolower', $ignored_extensions_arr ) );
+				if ( ! empty( $ignored_extensions_str ) && in_array( strtolower( $extension ), $ignored_extensions_arr, true ) ) {
 					return false;
 				}
 			}
@@ -415,6 +450,61 @@ if ( ! class_exists( 'FROU\Plugin_Core' ) ) {
 		}
 
 		/**
+		 * is_photo_size_handler.
+		 *
+		 * WordPress 7.1+ can make the small sizes of a photo in the browser and send each one on its own.
+		 * They already carry the new name of the photo, so the rules must not run on them again.
+		 *
+		 * @version 2.8.0
+		 * @since   2.8.0
+		 *
+		 * @param   array  $handler  REST route handler.
+		 *
+		 * @return bool
+		 */
+		protected function is_photo_size_handler( $handler ) {
+			return isset( $handler['callback'] ) && is_array( $handler['callback'] ) && isset( $handler['callback'][1] ) && 'sideload_item' === $handler['callback'][1];
+		}
+
+		/**
+		 * start_photo_size_request.
+		 *
+		 * @version 2.8.0
+		 * @since   2.8.0
+		 *
+		 * @param   mixed  $response
+		 * @param   array  $handler
+		 *
+		 * @return mixed
+		 */
+		public function start_photo_size_request( $response, $handler ) {
+			if ( $this->is_photo_size_handler( $handler ) ) {
+				$this->photo_size_request = true;
+			}
+
+			return $response;
+		}
+
+		/**
+		 * end_photo_size_request.
+		 *
+		 * @version 2.8.0
+		 * @since   2.8.0
+		 *
+		 * @param   mixed  $response
+		 * @param   array  $handler
+		 *
+		 * @return mixed
+		 */
+		public function end_photo_size_request( $response, $handler ) {
+			if ( $this->is_photo_size_handler( $handler ) ) {
+				$this->photo_size_request = false;
+			}
+
+			return $response;
+		}
+
+		/**
 		 * set_upload_in_progress.
 		 *
 		 * Marks the request as handling a file upload (or sideload), so filename
@@ -430,7 +520,15 @@ if ( ! class_exists( 'FROU\Plugin_Core' ) ) {
 		 * @return array
 		 */
 		public function set_upload_in_progress( $file ) {
+			if ( $this->photo_size_request ) {
+				return $file;
+			}
+
 			$this->upload_in_progress = true;
+
+			if ( is_array( $file ) && isset( $file['name'] ) && is_string( $file['name'] ) ) {
+				$this->current_upload_name = pathinfo( wp_basename( $file['name'] ), PATHINFO_FILENAME );
+			}
 
 			add_filter( 'sanitize_file_name', array( $this, 'sanitize_filename_on_upload' ), 10, 2 );
 
@@ -455,6 +553,10 @@ if ( ! class_exists( 'FROU\Plugin_Core' ) ) {
 		 * @return array
 		 */
 		public function clear_upload_in_progress( $upload ) {
+			if ( '' !== $this->current_upload_name && is_array( $upload ) && ! empty( $upload['file'] ) ) {
+				$this->uploaded_names[ wp_normalize_path( $upload['file'] ) ] = $this->current_upload_name;
+			}
+			$this->current_upload_name = '';
 			$this->deactivate_upload_in_progress();
 
 			return $upload;
@@ -654,6 +756,14 @@ if ( ! class_exists( 'FROU\Plugin_Core' ) ) {
 			$filename = $this->add_separator( $filename, $filename_arr );
 			$filename = $this->translate_rules( $filename, $filename_arr );
 
+			// A slash would point to a folder that does not exist, and the upload would fail.
+			$filename = str_replace( array( '/', '\\' ), '-', $filename );
+
+			// A name with nothing left, for example in Japanese or Cyrillic, would become a file with no name, like ".jpg".
+			if ( '' === trim( str_replace( $filename_arr['structure']['separator'], '', $filename ), " .-_" ) ) {
+				$filename = $this->get_safe_name( $filename_original );
+			}
+
 			$filename = apply_filters( 'frou_after_sanitize_file_name', $filename, $info );
 
 			if ( ! empty( $info['extension'] ) ) {
@@ -683,6 +793,88 @@ if ( ! class_exists( 'FROU\Plugin_Core' ) ) {
 			}
 
 			return $filename;
+		}
+
+		/**
+		 * A readable name for a file whose name has no Latin letters or numbers.
+		 *
+		 * @version 2.8.0
+		 * @since   2.8.0
+		 *
+		 * @param   string  $filename  Without extension.
+		 *
+		 * @return string
+		 */
+		public function get_safe_name( $filename ) {
+			$name = (string) $filename;
+			if ( function_exists( 'transliterator_transliterate' ) ) {
+				$name = (string) transliterator_transliterate( 'Any-Latin; Latin-ASCII; Lower()', $name );
+			}
+			$name = preg_replace( '/[^a-z0-9]+/', '-', strtolower( remove_accents( $name ) ) );
+			$name = trim( (string) $name, '-' );
+			if ( '' === $name ) {
+				$name = 'file-' . wp_date( 'Ymd-His' );
+			}
+
+			return apply_filters( 'frou_safe_name', $name, $filename );
+		}
+
+		/**
+		 * The name a file would get if it was uploaded now. Nothing is saved.
+		 *
+		 * @version 2.8.0
+		 * @since   2.8.0
+		 *
+		 * @param   string  $filename  With extension.
+		 *
+		 * @return string|null The new name with extension, or null when the settings leave this file alone.
+		 */
+		public function name_for_upload( $filename ) {
+			$applied = false;
+			$check   = function ( $name ) use ( &$applied ) {
+				$applied = true;
+
+				return $name;
+			};
+			$uploading         = $this->upload_in_progress;
+			$this->only_naming = true;
+			add_filter( 'frou_after_sanitize_file_name', $check, 1 );
+			if ( ! $uploading ) {
+				$this->upload_in_progress = true;
+				add_filter( 'sanitize_file_name', array( $this, 'sanitize_filename_on_upload' ), 10, 2 );
+			}
+			$name = sanitize_file_name( $filename );
+			if ( ! $uploading ) {
+				$this->deactivate_upload_in_progress();
+			}
+			remove_filter( 'frou_after_sanitize_file_name', $check, 1 );
+			$this->only_naming = false;
+
+			return $applied ? $name : null;
+		}
+
+		/**
+		 * Defaults for new sites only. A site that saved settings or renamed a file before keeps what it has.
+		 *
+		 * @version 2.8.0
+		 * @since   2.8.0
+		 */
+		public static function set_new_site_defaults() {
+			if ( false !== get_option( 'frou_general_opt' ) || false !== get_option( 'frou_filenaming_rules_opt' ) ) {
+				return;
+			}
+			$used = get_posts( array(
+				'post_type'   => 'attachment',
+				'post_status' => 'any',
+				'numberposts' => 1,
+				'fields'      => 'ids',
+				'meta_key'    => '_frou_original_filename', // phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_key -- Once, on activation.
+			) );
+			if ( $used ) {
+				return;
+			}
+			// Without a post title, the name would be used twice: "site-photo-photo.jpg".
+			add_option( 'frou_filenaming_rules_opt', array( 'use_filename_on_empty_title' => 'off' ) );
 		}
 
 		/**

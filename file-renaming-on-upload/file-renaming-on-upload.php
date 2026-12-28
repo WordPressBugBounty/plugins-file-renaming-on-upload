@@ -3,7 +3,7 @@
 Plugin Name: Rename Media Files: Improve Your SEO
 Plugin URI: https://wordpress.org/plugins/file-renaming-on-upload/
 Description: Fixes file uploads with accents and special characters by renaming them. It also improves your SEO.
-Version: 2.7.2
+Version: 2.8.0
 Requires at least: 5.3
 Requires PHP: 7.0
 Text Domain: file-renaming-on-upload
@@ -74,6 +74,7 @@ if ( ! function_exists( '\FROU\file_renaming_on_upload' ) ) {
 // Set transient on activation
 register_activation_hook( __FILE__, function(){
 	file_renaming_on_upload_autoload();
+	Plugin_Core::set_new_site_defaults();
 	set_transient( 'frou_activated_or_updated', true, 30 );
 });
 
